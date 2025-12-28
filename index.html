@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Jogo de Carro - Estilo SNES (HTML Canvas)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;color:#ddd;display:flex;align-items:center;justify-content:center;font-family:monospace}
+    #gameWrap{image-rendering:pixelated}
+    canvas{background:#6aa84fff;display:block}
+    .overlay{position:fixed;left:20px;top:20px;color:#fff}
+    .hint{font-size:14px;opacity:0.9}
+  </style>
+</head>
+<body>
+  <div id="gameWrap">
+    <canvas id="game" width="250" height="250"></canvas>
+  </div>
+  <div class="overlay">
+    <div>Setas: mover • Espaço: soltar bomba • Enter: começar/reiniciar</div>
+    <div class="hint">Vidas iniciais: 10 • Níveis: 5</div>
+  </div>
+
+<script>
+// Jogo de carro estilojuni SNES - único arquivo HTML
+// Resolução base (pixel-art SNES-like)
+const BASE_W = 300, BASE_H = 234, SCALE = 3;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.style.width = BASE_W * SCALE + 'px';
+canvas.style.height = BASE_H * SCALE + 'px';
+ctx.imageSmoothingEnabled = false;
+
+// Game state
+let running = false;
+let score = 0;
+let lives = 10;
+let level = 1;
+const MAX_LEVEL = 5;
+let spawnTimer = 0;
+let enemies = [];
+let bombs = [];
+let explosions = [];
+
+// Player
+const player = {
+  x: BASE_W/2 - 10,
+  y: BASE_H - 40,
+  w: 20,
+  h: 30,
+  speed: 2.2,
+  sprite: null
+};
+
+// Input
+const keys = {};
+window.addEventListener('keydown', e=>{ keys[e.code]=true; if(e.code==='Enter'){ if(!running) startGame(); } });
+window.addEventListener('keyup', e=>{ keys[e.code]=false; });
+
+// WebAudio simple synth for beeps/explosion/engine
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function beep(time=0.05,freq=880,type='sine',when=0){
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq,audioCtx.currentTime+when);
+  g.gain.setValueAtTime(0.0001,audioCtx.currentTime+when);
+  g.gain.exponentialRampToValueAtTime(0.12,audioCtx.currentTime+when+0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001,audioCtx.currentTime+when+time);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(audioCtx.currentTime+when); o.stop(audioCtx.currentTime+when+time+0.02);
+}
+function explosionSound(){
+  const now = audioCtx.currentTime;
+  for(let i=0;i<6;i++){ beep(0.06,200+Math.random()*800,'sawtooth',i*0.01); }
+}
+function engineHum(){
+  // light background hum (non-looping; called periodically)
+  const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+  o.type='square'; o.frequency.setValueAtTime(80,audioCtx.currentTime);
+  g.gain.setValueAtTime(0.01,audioCtx.currentTime);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); setTimeout(()=>{ o.stop(); },150);
+}
+
+// Pixelated drawing helpers (SNES-like sprites using colored rectangles)
+function drawCar(px,py){
+  // simple pixel car - draw scaled blocks
+  const s = 2; // pixel block size
+  // body
+  ctx.fillStyle='#c0392b';
+  roundRect(px,py,20,12,2);
+  ctx.fillStyle='#992d22'; ctx.fillRect(px+2,py+12-2,16,2);
+  // windows
+  ctx.fillStyle='#a9e7ff'; ctx.fillRect(px+3,py+2,6,3);
+  ctx.fillRect(px+11,py+2,6,3);
+  // wheels
+  ctx.fillStyle='#111'; ctx.fillRect(px+2,py+12,4,4); ctx.fillRect(px+14,py+12,4,4);
+}
+function drawEnemy(e){
+  ctx.fillStyle = '#34495e';
+  ctx.fillRect(e.x,e.y,e.w,e.h);
+  ctx.fillStyle='#2c3e50'; ctx.fillRect(e.x+2,e.y+2, e.w-4, e.h-4);
+}
+function drawBomb(b){
+  ctx.fillStyle='#222'; ctx.beginPath(); ctx.arc(b.x,b.y,4,0,Math.PI*2); ctx.fill();
+}
+function drawExplosion(ex){
+  const life = ex.life;
+  const r = 6 + (1-life)*18;
+  ctx.beginPath(); ctx.fillStyle=`rgba(255,165,0,${0.6*life})`; ctx.arc(ex.x,ex.y,r,0,Math.PI*2); ctx.fill();
+}
+
+function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.fill(); }
+
+// Gameplay
+function spawnEnemy(){
+  const w = 18, h = 14;
+  const x = Math.random()*(BASE_W - w - 20) + 10;
+  const y = -h;
+  const speed = 0.6 + level*0.4 + Math.random()*0.6;
+  enemies.push({x,y,w,h,speed});
+}
+
+function update(dt){
+  if(!running) return;
+  // player move
+  if(keys['ArrowLeft']) player.x -= player.speed*dt;
+  if(keys['ArrowRight']) player.x += player.speed*dt;
+  if(keys['ArrowUp']) player.y -= player.speed*dt;
+  if(keys['ArrowDown']) player.y += player.speed*dt;
+  // clamp
+  player.x = Math.max(6, Math.min(BASE_W - player.w - 6, player.x));
+  player.y = Math.max(6, Math.min(BASE_H - player.h - 6, player.y));
+
+  // drop bomb
+  if(keys['Space']){
+    if(!player._bombCooldown || Date.now()-player._bombCooldown>400){
+      bombs.push({x:player.x+player.w/2, y:player.y, vy:-2.5, life:100});
+      player._bombCooldown = Date.now();
+      beep(0.08,600,'triangle');
+    }
+  }
+
+  // enemies
+  spawnTimer += dt;
+  const spawnInterval = Math.max(30 - level*4, 12);
+  if(spawnTimer > spawnInterval){ spawnTimer = 0; spawnEnemy(); }
+
+  enemies.forEach((e,i)=>{
+    e.y += e.speed*dt;
+    if(e.y > BASE_H+20) enemies.splice(i,1);
+  });
+
+  // bombs
+  bombs.forEach((b,bi)=>{
+    b.y += b.vy*dt;
+    b.life -= dt;
+    if(b.life<=0 || b.y < -10) bombs.splice(bi,1);
+  });
+
+  // collisions: bomb hits enemy
+  bombs.forEach((b,bi)=>{
+    enemies.forEach((e,ei)=>{
+      if(collidePointRect(b.x,b.y, e.x, e.y, e.w, e.h)){
+        // explode
+        explosions.push({x:e.x+e.w/2, y:e.y+e.h/2, life:1.0});
+        enemies.splice(ei,1);
+        if(bombs[bi]) bombs.splice(bi,1);
+        explosionSound();
+        score += 10*level;
+      }
+    });
+  });
+
+  // enemy hits player
+  enemies.forEach((e,ei)=>{
+    if(rectsCollide(e, player)){
+      enemies.splice(ei,1);
+      // lose life
+      lives -= 1;
+      beep(0.18,220,'sine'); // bip when lose
+      explosions.push({x:player.x+player.w/2, y:player.y+player.h/2, life:1.0});
+      if(lives<=0){ gameOver(); }
+    }
+  });
+
+  // update explosions
+  explosions.forEach((ex,i)=>{
+    ex.life -= 0.02*dt;
+    if(ex.life <= 0) explosions.splice(i,1);
+  });
+
+  // level up
+  const levelThreshold = level * 200;
+  if(score >= levelThreshold && level < MAX_LEVEL){
+    level += 1; beep(0.12,900+level*60,'sine'); engineHum();
+  }
+}
+
+function collidePointRect(px,py, rx,ry,rw,rh){ return px>=rx && px<=rx+rw && py>=ry && py<=ry+rh; }
+function rectsCollide(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+
+let lastTime = performance.now();
+function loop(now){
+  const dt = Math.min( (now - lastTime)/16.6667, 120 ); // normalized to ~60fps units
+  lastTime = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+function render(){
+  // clear
+  ctx.fillStyle = '#6aa84fff'; ctx.fillRect(0,0,BASE_W,BASE_H);
+
+  // track moving stripes
+  const stripeH = 18;
+  for(let y=0; y<BASE_H; y += stripeH*2){
+    ctx.fillStyle = '#4a7b3b'; ctx.fillRect(40, (y + (performance.now()/12)% (stripeH*2)) - stripeH, BASE_W-80, stripeH);
+  }
+
+  // draw player car
+  drawCar(player.x, player.y);
+
+  // draw enemies
+  enemies.forEach(drawEnemy);
+  bombs.forEach(drawBomb);
+  explosions.forEach(drawExplosion);
+
+  // HUD
+  ctx.fillStyle = '#00000099'; ctx.fillRect(6,6,122,34);
+  ctx.fillStyle='#fff'; ctx.font='10px monospace'; ctx.fillText('Pontuacao: '+score, 10, 18);
+  ctx.fillText('Vidas: '+lives, 10, 30);
+  ctx.fillText('Nivel: '+level+'/'+MAX_LEVEL, 82, 18);
+
+  if(!running){
+    // overlay start / pause
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(0,0,BASE_W,BASE_H);
+    ctx.fillStyle='#fff'; ctx.font='16px monospace'; ctx.textAlign='center';
+    ctx.fillText('JOGO DE CARRO - ESTILO SNES', BASE_W/2, BASE_H/2 - 30);
+    ctx.font='12px monospace';
+    if(lives<=0){ ctx.fillText('GAME OVER - Pressione Enter para reiniciar', BASE_W/2, BASE_H/2);
+    } else { ctx.fillText('Pressione Enter para Começar', BASE_W/2, BASE_H/2); }
+    ctx.textAlign='left';
+  }
+}
+
+function startGame(){
+  // resume audio context if necessary
+  if(audioCtx.state === 'suspended') audioCtx.resume();
+  running = true; score = 0; lives = 10; level = 1; enemies=[]; bombs=[]; explosions=[]; spawnTimer=0;
+  lastTime = performance.now();
+}
+function gameOver(){
+  running = false; beep(0.22,120,'sine'); // final beep
+}
+
+// auto-start render loop
+requestAnimationFrame(loop);
+
+// Ensure canvas scales crisp when resized
+function resizeCanvas(){
+  // keep scale but center
+}
+window.addEventListener('resize', resizeCanvas);
+
+// small touches: gentle background engine sound every few seconds while running
+setInterval(()=>{ if(running) engineHum(); }, 1200);
+
+// friendly note to allow Enter also when game ended
+window.addEventListener('keydown', (e)=>{
+  if(e.code==='Enter'){
+    if(!running) startGame();
+  }
+});
+
+</script>
+</body>
+</html>
